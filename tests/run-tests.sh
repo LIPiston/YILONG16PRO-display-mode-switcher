@@ -48,6 +48,9 @@ fi
 GUID="9f33f85c-13ca-4fd1-9c4a-96217722c593"
 VAR_NAME="OemMagicVariable-$GUID"
 DOOR_NAME="OemMagicDoor-$GUID"
+BACKUP_VAR_PREFIX="OemMagicVariable"
+BACKUP_DOOR_PREFIX="OemMagicDoor"
+BACKUP_RETENTION=3
 
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gpu-mode-tests.XXXXXX")"
 chmod 700 "$TEST_ROOT"
@@ -204,6 +207,16 @@ create_door() {
   local path="$1" value="$2"
   printf '\x07\x00\x00\x00' > "$path"
   printf "\\x$(printf '%02x' "$value")" >> "$path"
+}
+
+create_backup_group() {
+  local dir="$1" ts="$2" mode="${3:-0}" vbin door
+  vbin="$dir/${BACKUP_VAR_PREFIX}-${mode}-${ts}.bin"
+  door="$dir/${BACKUP_DOOR_PREFIX}-${ts}.bin"
+  create_var "$vbin" "$mode"
+  create_door "$door" 1
+  file_sha "$vbin" > "$vbin.sha256"
+  file_sha "$door" > "$door.sha256"
 }
 
 write_mock() {
@@ -553,6 +566,26 @@ run_testing_noreadlink() {
   LAST_OUTPUT="$(cat "$OUTPUT_FILE")"
 }
 
+# `backups` must not create its target directory, lock or log.  Point the
+# backup dir at a missing final component (GNU readlink -f accepts a missing
+# last component) while keeping the lock/log parents resolvable.
+run_backups_missing_dir() {
+  local case_dir="$1"; shift
+  OUTPUT_FILE="$case_dir/output.txt"
+  env \
+    GPU_MODE_TESTING=1 \
+    GPU_MODE_EFIVARS_DIR="$case_dir/efivars" \
+    GPU_MODE_BACKUP_DIR="$case_dir/fresh-backups" \
+    GPU_MODE_LOG="$case_dir/mocklog/gpu-mode.log" \
+    GPU_MODE_SYSFS_ROOT="$case_dir/sys" \
+    GPU_MODE_LOCK_FILE="$case_dir/mocklog/.gpu-mode.lock" \
+    PATH="$case_dir/mockbin:$PATH" \
+    MOCK_LOG="$case_dir/mocklog" \
+    "$GPU_MODE" "$@" >"$OUTPUT_FILE" 2>&1
+  RC=$?
+  LAST_OUTPUT="$(cat "$OUTPUT_FILE")"
+}
+
 
 add_corrupting_python_wrapper() {
   local case_dir="$1"
@@ -891,6 +924,7 @@ assert_eq "help: exit 0" "0" "$RC"
 assert_contains "help: usage" "Usage:"
 assert_contains "help: set syntax" "set 0|1|2"
 assert_contains "help: restore syntax" "restore <backup.bin>"
+assert_contains "help: backups command" "gpu-mode backups"
 assert_contains "help: dry-run documented" "--dry-run"
 
 new_case noargs 0
@@ -1637,7 +1671,101 @@ exec 7>&-
 assert_not_exists "lock: no chattr" "$CASE/mocklog/chattr.log"
 
 # ---------------------------------------------------------------------------
-# 8. Final sandbox assertion
+# 8. backup retention and read-only `backups` path command
+# ---------------------------------------------------------------------------
+new_case rotate4 0
+for ts in 20200101-000000-000000001 20200102-000000-000000002 \
+          20200103-000000-000000003 20200104-000000-000000004; do
+  create_backup_group "$CASE/backups" "$ts" 0
+done
+run_case "$CASE" set 2
+assert_eq "retention: 4 old + new keeps 3 groups (exit)" "0" "$RC"
+assert_eq "retention: exactly 3 groups of .bin" "6" "$(bin_count "$CASE/backups")"
+assert_eq "retention: exactly 3 groups of .sha256" "6" "$(sha_count "$CASE/backups")"
+assert_not_exists "retention: oldest var bin removed" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200101-000000-000000001.bin"
+assert_not_exists "retention: oldest door bin removed" "$CASE/backups/${BACKUP_DOOR_PREFIX}-20200101-000000-000000001.bin"
+assert_not_exists "retention: oldest var sidecar removed" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200101-000000-000000001.bin.sha256"
+assert_not_exists "retention: oldest door sidecar removed" "$CASE/backups/${BACKUP_DOOR_PREFIX}-20200101-000000-000000001.bin.sha256"
+assert_not_exists "retention: second oldest group removed" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200102-000000-000000002.bin"
+assert_exists "retention: third newest kept" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200103-000000-000000003.bin"
+assert_exists "retention: fourth newest kept" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200104-000000-000000004.bin"
+assert_found_file "retention: new variable group kept" "$CASE/backups" 'OemMagicVariable-0-*.bin'
+assert_found_file "retention: new door group kept" "$CASE/backups" 'OemMagicDoor-*.bin'
+
+new_case rotateunknown 0
+for ts in 20200101-000000-000000001 20200102-000000-000000002 \
+          20200103-000000-000000003 20200104-000000-000000004; do
+  create_backup_group "$CASE/backups" "$ts" 0
+done
+printf 'keep me\n' > "$CASE/backups/notes.txt"
+printf 'keep me\n' > "$CASE/backups/${BACKUP_DOOR_PREFIX}-not-a-timestamp.bin"
+printf 'keep me\n' > "$CASE/backups/${BACKUP_VAR_PREFIX}-9-20200101-000000-000000009.bin"
+printf 'keep me\n' > "$CASE/backups/.restore-source.123.456"
+run_case "$CASE" set 2
+assert_eq "retention unknown: exit 0" "0" "$RC"
+assert_eq "retention unknown: 3 groups plus unknown .bin kept" "8" "$(bin_count "$CASE/backups")"
+assert_exists "retention unknown: unrelated file kept" "$CASE/backups/notes.txt"
+assert_exists "retention unknown: non-timestamp door file kept" "$CASE/backups/${BACKUP_DOOR_PREFIX}-not-a-timestamp.bin"
+assert_exists "retention unknown: invalid-mode var file kept" "$CASE/backups/${BACKUP_VAR_PREFIX}-9-20200101-000000-000000009.bin"
+assert_exists "retention unknown: pinned restore file kept" "$CASE/backups/.restore-source.123.456"
+
+new_case rotateincomplete 0
+for ts in 20200102-000000-000000002 20200103-000000-000000003 \
+          20200104-000000-000000004; do
+  create_backup_group "$CASE/backups" "$ts" 0
+done
+inc_var="$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200101-000000-000000001.bin"
+create_var "$inc_var" 0
+file_sha "$inc_var" > "$inc_var.sha256"
+run_case "$CASE" set 2
+assert_eq "retention incomplete: exit 0" "0" "$RC"
+assert_contains "retention incomplete: warns" "incomplete backup group"
+assert_exists "retention incomplete: variable bin kept" "$inc_var"
+assert_exists "retention incomplete: variable sidecar kept" "$inc_var.sha256"
+assert_not_exists "retention incomplete: door still absent" "$CASE/backups/${BACKUP_DOOR_PREFIX}-20200101-000000-000000001.bin"
+assert_not_exists "retention incomplete: old complete group still rotated" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200102-000000-000000002.bin"
+
+new_case rotatesource 0
+create_backup_group "$CASE/backups" 20200101-000000-000000001 1
+create_backup_group "$CASE/backups" 20200102-000000-000000002 0
+create_backup_group "$CASE/backups" 20200103-000000-000000003 0
+create_backup_group "$CASE/backups" 20200104-000000-000000004 0
+rotate_source="$CASE/backups/${BACKUP_VAR_PREFIX}-1-20200101-000000-000000001.bin"
+cp -- "$CASE/efivars/$VAR_NAME" "$CASE/original-var.bin"
+run_case "$CASE" restore "$rotate_source"
+assert_eq "retention restore source: exit 0" "0" "$RC"
+assert_exists "retention restore source: source bin kept" "$rotate_source"
+assert_exists "retention restore source: source sidecar kept" "$rotate_source.sha256"
+assert_exists "retention restore source: source door kept" "$CASE/backups/${BACKUP_DOOR_PREFIX}-20200101-000000-000000001.bin"
+assert_exists "retention restore source: source door sidecar kept" "$CASE/backups/${BACKUP_DOOR_PREFIX}-20200101-000000-000000001.bin.sha256"
+assert_not_exists "retention restore source: unprotected old group removed" "$CASE/backups/${BACKUP_VAR_PREFIX}-0-20200102-000000-000000002.bin"
+assert_file_eq "retention restore source: restore wrote source bytes" "$rotate_source" "$CASE/efivars/$VAR_NAME"
+
+new_case backupscmd 0
+run_backups_missing_dir "$CASE" backups
+assert_eq "backups: exit 0" "0" "$RC"
+assert_eq "backups: absolute path for cd" "$CASE/fresh-backups/" "$LAST_OUTPUT"
+assert_eq "backups: stdout is one line" "1" "$(wc -l < "$OUTPUT_FILE" | tr -d ' ')"
+assert_not_exists "backups: does not create directory" "$CASE/fresh-backups"
+assert_not_exists "backups: does not create lock" "$CASE/mocklog/.gpu-mode.lock"
+assert_not_exists "backups: does not write log" "$CASE/mocklog/gpu-mode.log"
+assert_not_exists "backups: no sudo" "$CASE/mocklog/sudo.log"
+assert_not_exists "backups: no chattr" "$CASE/mocklog/chattr.log"
+
+new_case backupsbad 0
+run_case "$CASE" backups extra
+assert_eq "backups extra arg: exit 1" "1" "$RC"
+assert_contains "backups extra arg: explained" "backups takes no arguments"
+assert_not_exists "backups extra arg: no sudo" "$CASE/mocklog/sudo.log"
+
+new_case backupsnosudo 0
+run_escalation_case "$CASE" backups
+assert_eq "backups non-testing: exit 0" "0" "$RC"
+assert_eq "backups non-testing: production path" "/var/lib/gpu-mode/backups/" "$LAST_OUTPUT"
+assert_not_exists "backups non-testing: never escalates" "$CASE/mocklog/sudo.log"
+
+# ---------------------------------------------------------------------------
+# 9. Final sandbox assertion
 # ---------------------------------------------------------------------------
 if [ "$SANDBOX" = 1 ]; then
   count="$(find /sys/firmware/efi/efivars -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"

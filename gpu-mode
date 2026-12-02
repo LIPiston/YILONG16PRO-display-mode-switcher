@@ -17,6 +17,7 @@ readonly VAR_BASENAME="OemMagicVariable-$GUID"
 readonly DOOR_BASENAME="OemMagicDoor-$GUID"
 readonly BACKUP_VAR_PREFIX="OemMagicVariable"
 readonly BACKUP_DOOR_PREFIX="OemMagicDoor"
+readonly BACKUP_RETENTION=3
 readonly EXPECTED_SIZE=184
 readonly DOOR_SIZE=5
 readonly MODE_OFFSET=102
@@ -36,16 +37,27 @@ Usage:
   gpu-mode self-test
   gpu-mode set 0|1|2 [--dry-run] [--reboot] [--force]
   gpu-mode restore <backup.bin>
+  gpu-mode backups
 
   Run these as a normal user.  For a valid command gpu-mode re-executes
   itself with sudo (without -E), so sudo may ask for your password
   interactively.  --help, unknown commands, and syntax errors are handled
-  before any escalation and never trigger sudo.
+  before any escalation and never trigger sudo.  `backups` is read-only,
+  never escalates, and prints the absolute backup directory for `cd`.
 
 Modes:
   0  MSHYBRID (hybrid, iGPU drives the internal panel)
   1  dGPU-only (dGPU drives the internal panel)
   2  iGPU-only (dGPU is hidden; BIOS Display Mode is not available)
+
+Backups:
+  Written before every real write under /var/lib/gpu-mode/backups/.
+  `gpu-mode backups` prints that absolute directory (read-only, no sudo).
+  Only the newest 3 complete backup groups are kept.  Older complete groups
+  (variable/door .bin and their .sha256) are deleted automatically and
+  cannot be recovered.  Copy backups elsewhere to keep them longer.
+  Incomplete groups, pinned .restore-source.* files and unknown files are
+  never deleted.
 
 What it changes:
   OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593
@@ -142,6 +154,9 @@ validate_cli() {
       ;;
     restore)
       [ "$#" -eq 1 ] || die 1 "restore requires exactly one 184-byte backup: restore <backup.bin>"
+      ;;
+    backups)
+      [ "$#" -eq 0 ] || die 1 "backups takes no arguments"
       ;;
     set)
       validate_set_syntax "$@"
@@ -394,6 +409,7 @@ DOOR="$EFIVARS_DIR/$DOOR_BASENAME"
 BACKUP_VAR=""
 BACKUP_DOOR=""
 PINNED_SOURCE=""
+PROTECTED_BACKUP_SOURCE=""
 IMMUTABLE_CLEARED=0
 CLEANUP_DONE=0
 WRITE_ATTEMPTED=0
@@ -794,6 +810,147 @@ acquire_lock() {
   fi
 }
 
+# Extract the shared timestamp from a tool-named backup or its sidecar.
+# Prints nothing for any other name (including pinned .restore-source.* files).
+backup_group_timestamp_of() {
+  local p="$1" b
+  b="${p##*/}"
+  if [[ "$b" =~ ^${BACKUP_VAR_PREFIX}-[0-2]-([0-9]{8}-[0-9]{6}-[0-9]+)\.bin(\.sha256)?$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  elif [[ "$b" =~ ^${BACKUP_DOOR_PREFIX}-([0-9]{8}-[0-9]{6}-[0-9]+)\.bin(\.sha256)?$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# A backup group is complete only when exactly one variable .bin, its
+# .sha256, one door .bin and its .sha256 share the timestamp.  Nothing is
+# deleted unless this returns 0 (any missing, duplicate, symlinked or
+# misnamed piece leaves the whole group untouched).
+backup_group_files() {
+  local dir="$1" ts="$2" f b
+  local -a vbins=() vshas=() dbins=() dshas=()
+
+  for f in "$dir/${BACKUP_VAR_PREFIX}-"*"-${ts}.bin"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    b="${f##*/}"
+    [[ "$b" =~ ^${BACKUP_VAR_PREFIX}-[0-2]-${ts}\.bin$ ]] || continue
+    vbins+=("$f")
+  done
+  for f in "$dir/${BACKUP_VAR_PREFIX}-"*"-${ts}.bin.sha256"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    b="${f##*/}"
+    [[ "$b" =~ ^${BACKUP_VAR_PREFIX}-[0-2]-${ts}\.bin\.sha256$ ]] || continue
+    vshas+=("$f")
+  done
+  for f in "$dir/${BACKUP_DOOR_PREFIX}-${ts}.bin"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    b="${f##*/}"
+    [[ "$b" =~ ^${BACKUP_DOOR_PREFIX}-${ts}\.bin$ ]] || continue
+    dbins+=("$f")
+  done
+  for f in "$dir/${BACKUP_DOOR_PREFIX}-${ts}.bin.sha256"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    b="${f##*/}"
+    [[ "$b" =~ ^${BACKUP_DOOR_PREFIX}-${ts}\.bin\.sha256$ ]] || continue
+    dshas+=("$f")
+  done
+
+  [ "${#vbins[@]}" -eq 1 ] || return 1
+  [ "${#vshas[@]}" -eq 1 ] || return 1
+  [ "${#dbins[@]}" -eq 1 ] || return 1
+  [ "${#dshas[@]}" -eq 1 ] || return 1
+  [ "${vshas[0]}" = "${vbins[0]}.sha256" ] || return 1
+  [ "${dshas[0]}" = "${dbins[0]}.sha256" ] || return 1
+
+  printf '%s\n%s\n%s\n%s\n' "${vbins[0]}" "${vshas[0]}" "${dbins[0]}" "${dshas[0]}"
+}
+
+# Keep only the newest BACKUP_RETENTION complete groups.  Incomplete groups,
+# unknown files, pinned restore copies and the restore source group active in
+# this run are left alone.  A failed unlink is a warning, never a write error.
+rotate_backups() {
+  local dir="$BACKUP_DIR"
+  local f b ts j kept=0 group_out gf protected_ts="" protected
+  local -a ts_all=() ts_sorted=() gfiles=()
+  local -A seen=()
+
+  [ -d "$dir" ] || return 0
+
+  if [ -n "${PROTECTED_BACKUP_SOURCE:-}" ]; then
+    protected_ts="$(backup_group_timestamp_of "$PROTECTED_BACKUP_SOURCE" 2>/dev/null || true)"
+  fi
+
+  for f in "$dir/${BACKUP_VAR_PREFIX}-"*.bin "$dir/${BACKUP_DOOR_PREFIX}-"*.bin; do
+    [ -e "$f" ] || continue
+    b="${f##*/}"
+    ts=""
+    if [[ "$b" =~ ^${BACKUP_VAR_PREFIX}-[0-2]-([0-9]{8}-[0-9]{6}-[0-9]+)\.bin$ ]]; then
+      ts="${BASH_REMATCH[1]}"
+    elif [[ "$b" =~ ^${BACKUP_DOOR_PREFIX}-([0-9]{8}-[0-9]{6}-[0-9]+)\.bin$ ]]; then
+      ts="${BASH_REMATCH[1]}"
+    else
+      continue
+    fi
+    if [ -z "${seen[$ts]:-}" ]; then
+      seen[$ts]=1
+      ts_all+=("$ts")
+    fi
+  done
+
+  [ "${#ts_all[@]}" -gt 0 ] || return 0
+
+  # Insertion sort, newest first.  Timestamps are zero-padded, so a plain
+  # string comparison is chronological and avoids another dependency.
+  for ts in "${ts_all[@]}"; do
+    j=${#ts_sorted[@]}
+    while [ "$j" -gt 0 ] && [[ "$ts" > "${ts_sorted[$((j - 1))]}" ]]; do
+      j=$((j - 1))
+    done
+    if [ "$j" -eq "${#ts_sorted[@]}" ]; then
+      ts_sorted+=("$ts")
+    else
+      ts_sorted=("${ts_sorted[@]:0:$j}" "$ts" "${ts_sorted[@]:$j}")
+    fi
+  done
+
+  for ts in "${ts_sorted[@]}"; do
+    if group_out="$(backup_group_files "$dir" "$ts")"; then
+      kept=$((kept + 1))
+      if [ "$kept" -le "$BACKUP_RETENTION" ]; then
+        continue
+      fi
+      mapfile -t gfiles <<< "$group_out"
+      protected=0
+      if [ -n "$protected_ts" ] && [ "$ts" = "$protected_ts" ]; then
+        protected=1
+      fi
+      if [ -n "${PROTECTED_BACKUP_SOURCE:-}" ]; then
+        for gf in "${gfiles[@]}"; do
+          if [ "$gf" = "$PROTECTED_BACKUP_SOURCE" ] || \
+             [ "$gf" = "$PROTECTED_BACKUP_SOURCE.sha256" ]; then
+            protected=1
+          fi
+        done
+      fi
+      if [ "$protected" -eq 1 ]; then
+        log_line WARN "retention: kept restore source group $ts" || true
+        continue
+      fi
+      for gf in "${gfiles[@]}"; do
+        if rm -f -- "$gf" 2>/dev/null; then
+          log_line INFO "retention: removed old backup $gf" || true
+        else
+          printf 'gpu-mode: warning: failed to remove old backup %s\n' "$gf" >&2
+          log_line WARN "retention: failed to remove $gf" || true
+        fi
+      done
+    else
+      printf 'gpu-mode: warning: incomplete backup group %s; leaving it untouched\n' "$ts" >&2
+      log_line WARN "retention: incomplete group $ts left untouched" || true
+    fi
+  done
+}
+
 backup_current() {
   local mode="$1" ts var_bak door_bak want got
   ensure_backup_dir
@@ -831,6 +988,10 @@ backup_current() {
   BACKUP_DOOR="$door_bak"
   printf 'backup: %s\n' "$var_bak"
   printf 'backup: %s\n' "$door_bak"
+
+  # The new group is verified above; now prune older complete groups.  A
+  # restore source active in this run is protected by PROTECTED_BACKUP_SOURCE.
+  rotate_backups
 }
 
 clear_immutable() {
@@ -1190,6 +1351,9 @@ cmd_restore() {
   PINNED_SOURCE="$pinned"
   printf '%s\n' "$pin_out"
 
+  # Never let retention delete the group the user selected as the restore
+  # source while this restore is running.
+  PROTECTED_BACKUP_SOURCE="$source"
   backup_current "$current"
   clear_immutable
 
@@ -1249,6 +1413,15 @@ main() {
   # Parse and validate argv before escalation: help and syntax errors must not
   # prompt for sudo.  Only a syntactically valid command reaches sudo.
   validate_cli "$cmd" "$@"
+
+  # `backups` is read-only: no sudo, no install, no lock, no log.  Print the
+  # configured absolute directory followed by a slash so it can be used as
+  # `cd "$(gpu-mode backups)"`.
+  if [ "$cmd" = "backups" ]; then
+    printf '%s\n' "${BACKUP_DIR%/}/"
+    exit 0
+  fi
+
   maybe_escalate "$cmd" "$@"
 
   case "$cmd" in
