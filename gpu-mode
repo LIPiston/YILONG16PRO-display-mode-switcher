@@ -1,0 +1,1279 @@
+#!/usr/bin/env bash
+# gpu-mode - switch the UEFI NVRAM display mode on MECHREVO YILONG (AMD).
+#
+# The only variable written by this tool is OemMagicVariable, and only
+# data[0x62] (file offset 102) is changed by `set`.  OemMagicDoor is read and
+# validated but never written.  No EC, WMI, ACPI hot-switch, setpci, efivar -w,
+# or automatic reboot is used.
+#
+# All writes are manual: the user must run `self-test`/`set`/`restore`
+# themselves.  `--dry-run` never calls chattr, never writes, and never reboots.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+readonly GUID="9f33f85c-13ca-4fd1-9c4a-96217722c593"
+readonly VAR_BASENAME="OemMagicVariable-$GUID"
+readonly DOOR_BASENAME="OemMagicDoor-$GUID"
+readonly BACKUP_VAR_PREFIX="OemMagicVariable"
+readonly BACKUP_DOOR_PREFIX="OemMagicDoor"
+readonly EXPECTED_SIZE=184
+readonly DOOR_SIZE=5
+readonly MODE_OFFSET=102
+readonly EXPECTED_ATTRS="07000000"
+readonly DEFAULT_EFIVARS="/sys/firmware/efi/efivars"
+readonly DEFAULT_BACKUP_DIR="/var/lib/gpu-mode/backups"
+readonly DEFAULT_LOG="/var/log/gpu-mode.log"
+readonly DEFAULT_SYSFS="/sys"
+readonly DEFAULT_LOCK="/run/gpu-mode.lock"
+
+usage() {
+  cat <<'EOF'
+gpu-mode - switch the UEFI NVRAM display mode on MECHREVO YILONG (AMD)
+
+Usage:
+  gpu-mode status
+  gpu-mode self-test
+  gpu-mode set 0|1|2 [--dry-run] [--reboot] [--force]
+  gpu-mode restore <backup.bin>
+
+  Run these as a normal user.  For a valid command gpu-mode re-executes
+  itself with sudo (without -E), so sudo may ask for your password
+  interactively.  --help, unknown commands, and syntax errors are handled
+  before any escalation and never trigger sudo.
+
+Modes:
+  0  MSHYBRID (hybrid, iGPU drives the internal panel)
+  1  dGPU-only (dGPU drives the internal panel)
+  2  iGPU-only (dGPU is hidden; BIOS Display Mode is not available)
+
+What it changes:
+  OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593
+  data[0x62] = file offset 102 (4-byte attributes + 0x62 payload offset)
+  A single 184-byte write after chattr -i; chattr +i is restored afterwards.
+
+Safety:
+  * Needs root for real work.  A non-root user is re-executed once via sudo;
+    GPU_MODE_* test overrides are removed before sudo so testing isolation
+    cannot cross into a privileged real run.
+  * OemMagicDoor is only checked (size 5, data[0] == 1); it is never written.
+  * AC power must be online for a real write.  --force (set only) overrides
+    that AC check and the "already in mode" skip; it never bypasses size,
+    attributes, door, mount, sidecar, or target checks.
+  * --dry-run prints old/new bytes, offset and SHA-256 without chattr/write.
+  * restore verifies <backup.bin>.sha256 when present and warns on stderr when
+    it is missing; the warning means integrity is NOT verified.
+  * --reboot is the only path that reboots; without it the tool stops after
+    a verified write.  This tool never reboots automatically.
+  * No EC, WMI, ACPI hot-switch, setpci, or `efivar -w` is used.
+  * AmdSetupPHX, AMD_PBS_SETUP, PCIEPowerControl and all other efivars are
+    never written.
+  * SIGHUP/SIGINT/SIGTERM/SIGQUIT run the same EXIT cleanup (restore
+    chattr +i) and then exit 129/130/143/131.  SIGKILL and power loss cannot
+    be trapped; after either, the immutable flag or mode state may be unknown.
+
+Exit codes:
+  0    success
+  1    usage / validation / door / AC / sidecar failure
+  2    write, readback, or immutable-restore failure
+  3    unsupported environment (missing dependency, efivarfs read-only, ...)
+  129  SIGHUP after cleanup
+  130  SIGINT after cleanup
+  131  SIGQUIT after cleanup
+  143  SIGTERM after cleanup
+
+Environment overrides (testing only, intentionally undocumented in normal use):
+  GPU_MODE_TESTING=1 requires GPU_MODE_EFIVARS_DIR and GPU_MODE_BACKUP_DIR to
+  point at a throwaway directory.  The resolved EFIVARS_DIR, VAR and DOOR paths
+  (including symlinks) are refused if they name the real efivarfs or a child
+  of it.  BACKUP_DIR, LOG_FILE and LOCK_FILE are also refused if they name
+  production state (/var/lib/gpu-mode, /var/log/gpu-mode.log,
+  /run/gpu-mode.lock).  Path canonicalization fails closed: if readlink is
+  unavailable or a path cannot be resolved, testing mode refuses to run.
+  GPU_MODE_SYSFS_ROOT, GPU_MODE_LOG and GPU_MODE_LOCK_FILE also exist for mock
+  tests.  All of these overrides are ignored unless GPU_MODE_TESTING=1.
+EOF
+}
+
+die() {
+  local code="$1"
+  shift
+  printf 'gpu-mode: %s\n' "$*" >&2
+  exit "$code"
+}
+
+need_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    die 3 "missing dependency: $1"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Command-line syntax, validated before any privileged escalation.  This only
+# parses argv; it never touches the efivars, backup, log, lock, or sysfs paths.
+# ---------------------------------------------------------------------------
+validate_set_syntax() {
+  local target="" arg
+  while [ "$#" -gt 0 ]; do
+    arg="$1"
+    shift
+    case "$arg" in
+      0|1|2)
+        [ -z "$target" ] || die 1 "multiple modes specified"
+        target="$arg"
+        ;;
+      --dry-run|--reboot|--force) ;;
+      -*) die 1 "unknown option: $arg" ;;
+      *) die 1 "invalid mode: $arg (expected 0|1|2)" ;;
+    esac
+  done
+  [ -n "$target" ] || die 1 "set requires a mode: set 0|1|2 [--dry-run] [--reboot] [--force]"
+}
+
+validate_cli() {
+  local cmd="$1"
+  shift
+  case "$cmd" in
+    status)
+      [ "$#" -eq 0 ] || die 1 "status takes no arguments"
+      ;;
+    self-test)
+      [ "$#" -eq 0 ] || die 1 "self-test takes no arguments"
+      ;;
+    restore)
+      [ "$#" -eq 1 ] || die 1 "restore requires exactly one 184-byte backup: restore <backup.bin>"
+      ;;
+    set)
+      validate_set_syntax "$@"
+      ;;
+    *)
+      printf 'gpu-mode: unknown command: %s\n' "$cmd" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# On-demand privilege escalation.  A normal user gets one interactive sudo
+# re-exec with the original argv; root never escalates and testing mode never
+# escalates.  No eval, no command concatenation, no sudo -E.
+# ---------------------------------------------------------------------------
+escalate_with_sudo() {
+  local cmd="$1" rc script_path="$0"
+  shift
+
+  # If sudo has already run but did not give us root, do not try again: this
+  # is the loop guard.  Under a correct sudo this branch is unreachable
+  # because the re-executed process has uid 0.
+  if [ -n "${SUDO_UID:-}" ]; then
+    die 1 "sudo did not grant root (SUDO_UID=$SUDO_UID); refusing to retry"
+  fi
+
+  command -v sudo >/dev/null 2>&1 || \
+    die 3 "not root and sudo not found; install sudo or run as root"
+
+  case "$script_path" in
+    */*) ;;
+    *) script_path="$(command -v "$0" 2>/dev/null || printf '%s' "$0")" ;;
+  esac
+
+  # Do not let a test-only environment cross the privilege boundary.  sudo
+  # already resets the environment by default; unsetting these here means even
+  # an env_keep rule cannot carry them into the privileged run.  The same
+  # applies to interpreter/loader hooks: sudoers that keep BASH_ENV, ENV or
+  # PYTHONPATH must not be able to inject code into the root-side process.
+  unset GPU_MODE_TESTING GPU_MODE_EFIVARS_DIR GPU_MODE_BACKUP_DIR \
+        GPU_MODE_LOG GPU_MODE_SYSFS_ROOT GPU_MODE_LOCK_FILE \
+        BASH_ENV ENV PYTHONPATH PYTHONHOME PYTHONSTARTUP \
+        LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
+
+  if sudo -- "$script_path" "$cmd" "$@"; then
+    exit 0
+  else
+    rc=$?
+    printf 'gpu-mode: sudo failed (exit %s); authentication denied, cancelled, or no terminal\n' "$rc" >&2
+    exit "$rc"
+  fi
+}
+
+maybe_escalate() {
+  local cmd="$1"
+  shift
+  [ "$TESTING" -eq 0 ] || return 0
+  [ "$(id -u)" -eq 0 ] && return 0
+  escalate_with_sudo "$cmd" "$@"
+}
+
+# Defend the privileged production path against a non-standard sudoers rule
+# that keeps caller-controlled PATH/BASH_ENV/PYTHONPATH (or loader hooks).
+# This runs only after sudo has actually granted root and never in testing
+# mode, so the isolated mock suite keeps its own PATH.
+#
+# Limitation: BASH_ENV/ENV are read by bash before this file runs, so refusing
+# here cannot undo startup code that was already sourced.  We still refuse
+# before touching NVRAM; the real fix is `env_reset` in sudoers and never
+# `env_keep` for BASH_ENV/ENV.  PYTHONPATH and PATH are changed before the
+# first python3/helper invocation, so those are fully mitigated.
+harden_privileged_env() {
+  [ "$TESTING" -eq 0 ] || return 0
+  [ "$EUID" -eq 0 ] || return 0
+  # Direct root shells are the operator's own environment.  The threat model
+  # here is the sudo re-exec boundary.
+  [ -n "${SUDO_UID:-}" ] || return 0
+
+  if [ -n "${BASH_ENV:-}" ] || [ -n "${ENV:-}" ] || \
+     [ -n "${LD_PRELOAD:-}" ] || [ -n "${LD_AUDIT:-}" ]; then
+    die 3 "refusing privileged run: BASH_ENV/ENV/LD_PRELOAD/LD_AUDIT was set across sudo; startup code may already have executed. Configure sudo with env_reset and do not env_keep these variables, then retry."
+  fi
+  unset PYTHONPATH PYTHONHOME PYTHONSTARTUP LD_LIBRARY_PATH
+  PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  export PATH
+}
+
+# Best-effort logging.  A failed log write is reported on stderr instead of
+# being silently swallowed; logging itself must never abort the caller.
+log_line() {
+  local level="$1" msg="$2" stamp
+  [ -n "$LOG_FILE" ] || return 0
+  stamp="$(date -Is 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S%z')"
+  if ! printf '%s %s %s\n' "$stamp" "$level" "$msg" >> "$LOG_FILE" 2>/dev/null; then
+    printf 'gpu-mode: warning: failed to write log %s\n' "$LOG_FILE" >&2
+    return 1
+  fi
+  return 0
+}
+
+log_write() {
+  printf '%s\n' "$*"
+  log_line INFO "$*" || true
+}
+
+log_error() {
+  printf 'gpu-mode: ERROR: %s\n' "$*" >&2
+  log_line ERROR "$*" || true
+}
+
+mode_label() {
+  case "$1" in
+    0) printf 'MSHYBRID/hybrid' ;;
+    1) printf 'dGPU-only' ;;
+    2) printf 'iGPU-only' ;;
+    *) printf 'unknown' ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Test-only safety guard.  Normal runs use the real paths above.
+# Canonicalization fails closed: if readlink is unavailable or a path cannot
+# be resolved, testing mode refuses to run instead of falling back to the raw
+# string.
+# ---------------------------------------------------------------------------
+canonicalize_path() {
+  local p="$1" out
+  command -v readlink >/dev/null 2>&1 || return 1
+  out="$(readlink -f -- "$p" 2>/dev/null)" || return 1
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
+path_is_real_efivars() {
+  case "$1" in
+    "$DEFAULT_EFIVARS"|"$DEFAULT_EFIVARS"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Production state must never be touched by a testing run, even through a
+# symlink.  This covers the backup tree, the log file and the lock file.
+path_is_protected_state() {
+  case "$1" in
+    /var/lib/gpu-mode|/var/lib/gpu-mode/*) return 0 ;;
+    "$DEFAULT_LOG") return 0 ;;
+    "$DEFAULT_LOCK") return 0 ;;
+  esac
+  return 1
+}
+
+# Refuse any testing-mode path that names the real efivarfs, a child of it, or
+# a symlink resolving to either.  This covers EFIVARS_DIR, the final VAR path
+# and the DOOR path individually, so a safe directory cannot smuggle in a
+# symlinked variable/door.
+guard_testing_path() {
+  local label="$1" p="$2" real link abslink
+  if path_is_real_efivars "$p"; then
+    die 1 "refusing: testing $label targets real efivarfs ($p)"
+  fi
+  if ! real="$(canonicalize_path "$p")"; then
+    die 1 "refusing: cannot canonicalize testing $label ($p)"
+  fi
+  if path_is_real_efivars "$real"; then
+    die 1 "refusing: testing $label targets real efivarfs ($real)"
+  fi
+  if [ -L "$p" ]; then
+    link="$(readlink -- "$p" 2>/dev/null || true)"
+    case "$link" in
+      /*) abslink="$link" ;;
+      '') abslink="" ;;
+      *) abslink="$(dirname -- "$p")/$link" ;;
+    esac
+    if [ -n "$abslink" ]; then
+      if ! real="$(canonicalize_path "$abslink")"; then
+        die 1 "refusing: cannot canonicalize testing $label symlink ($abslink)"
+      fi
+      if path_is_real_efivars "$abslink" || path_is_real_efivars "$real"; then
+        die 1 "refusing: testing $label symlink targets real efivarfs ($real)"
+      fi
+    fi
+  fi
+}
+
+# Refuse testing-mode backup/log/lock paths that resolve to production state.
+guard_testing_state_path() {
+  local label="$1" p="$2" real link abslink
+  if path_is_protected_state "$p"; then
+    die 1 "refusing: testing $label targets production state ($p)"
+  fi
+  if [ -L "$p" ]; then
+    link="$(readlink -- "$p" 2>/dev/null || true)"
+    case "$link" in
+      /*) abslink="$link" ;;
+      '') abslink="" ;;
+      *) abslink="$(dirname -- "$p")/$link" ;;
+    esac
+    if [ -n "$abslink" ]; then
+      if ! real="$(canonicalize_path "$abslink")"; then
+        die 1 "refusing: cannot canonicalize testing $label symlink ($abslink)"
+      fi
+      if path_is_protected_state "$abslink" || path_is_protected_state "$real"; then
+        die 1 "refusing: testing $label symlink targets production state ($real)"
+      fi
+    fi
+  fi
+  if ! real="$(canonicalize_path "$p")"; then
+    die 1 "refusing: cannot canonicalize testing $label ($p)"
+  fi
+  if path_is_protected_state "$real"; then
+    die 1 "refusing: testing $label targets production state ($real)"
+  fi
+}
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "help" ]; then
+  usage
+  exit 0
+fi
+
+TESTING=0
+EFIVARS_DIR="$DEFAULT_EFIVARS"
+BACKUP_DIR="$DEFAULT_BACKUP_DIR"
+LOG_FILE="$DEFAULT_LOG"
+SYSFS_ROOT="$DEFAULT_SYSFS"
+LOCK_FILE="$DEFAULT_LOCK"
+
+# Test-only overrides are deliberately honoured only under GPU_MODE_TESTING=1.
+# Without that flag, a stray GPU_MODE_* variable must never redirect a real run.
+if [ "${GPU_MODE_TESTING:-0}" = "1" ]; then
+  TESTING=1
+  EFIVARS_DIR="${GPU_MODE_EFIVARS_DIR:-$DEFAULT_EFIVARS}"
+  BACKUP_DIR="${GPU_MODE_BACKUP_DIR:-$DEFAULT_BACKUP_DIR}"
+  LOG_FILE="${GPU_MODE_LOG:-$DEFAULT_LOG}"
+  SYSFS_ROOT="${GPU_MODE_SYSFS_ROOT:-$DEFAULT_SYSFS}"
+  LOCK_FILE="${GPU_MODE_LOCK_FILE:-$DEFAULT_LOCK}"
+
+  [ -n "${GPU_MODE_EFIVARS_DIR:-}" ] || \
+    die 1 "testing mode requires GPU_MODE_EFIVARS_DIR"
+  [ -n "${GPU_MODE_BACKUP_DIR:-}" ] || \
+    die 1 "testing mode requires GPU_MODE_BACKUP_DIR"
+
+  [ -n "${GPU_MODE_LOCK_FILE:-}" ] || LOCK_FILE="$BACKUP_DIR/.gpu-mode.lock"
+  [ -n "${GPU_MODE_LOG:-}" ] || LOG_FILE="$BACKUP_DIR/gpu-mode.log"
+fi
+
+VAR="$EFIVARS_DIR/$VAR_BASENAME"
+DOOR="$EFIVARS_DIR/$DOOR_BASENAME"
+BACKUP_VAR=""
+BACKUP_DOOR=""
+PINNED_SOURCE=""
+IMMUTABLE_CLEARED=0
+CLEANUP_DONE=0
+WRITE_ATTEMPTED=0
+WRITE_VERIFIED=0
+
+if [ "$TESTING" -eq 1 ]; then
+  command -v readlink >/dev/null 2>&1 || \
+    die 1 "testing mode requires readlink for safe path canonicalization"
+  guard_testing_path "GPU_MODE_EFIVARS_DIR" "$EFIVARS_DIR"
+  guard_testing_path "variable" "$VAR"
+  guard_testing_path "door" "$DOOR"
+  guard_testing_path "GPU_MODE_BACKUP_DIR" "$BACKUP_DIR"
+  guard_testing_path "GPU_MODE_LOG" "$LOG_FILE"
+  guard_testing_path "GPU_MODE_LOCK_FILE" "$LOCK_FILE"
+  guard_testing_state_path "GPU_MODE_BACKUP_DIR" "$BACKUP_DIR"
+  guard_testing_state_path "GPU_MODE_LOG" "$LOG_FILE"
+  guard_testing_state_path "GPU_MODE_LOCK_FILE" "$LOCK_FILE"
+fi
+
+# Never inherit a caller-controlled PATH/PYTHONPATH into the root-side process.
+harden_privileged_env
+
+# ---------------------------------------------------------------------------
+# Immutable-flag trap: every exit path restores chattr +i.
+# Signals are converted into a normal exit so the same EXIT cleanup runs.
+# SIGKILL and power loss cannot be trapped; this is documented in README.md.
+# ---------------------------------------------------------------------------
+on_exit() {
+  local rc=$?
+  # Ignore further signals first, then detach EXIT, so a second signal cannot
+  # re-enter cleanup or interrupt it midway.
+  trap '' INT TERM HUP QUIT
+  trap - EXIT
+  if [ "$CLEANUP_DONE" = "1" ]; then
+    exit "$rc"
+  fi
+  CLEANUP_DONE=1
+  if [ -n "${PINNED_SOURCE:-}" ]; then
+    rm -f -- "$PINNED_SOURCE" 2>/dev/null || true
+    PINNED_SOURCE=""
+  fi
+  if [ "$IMMUTABLE_CLEARED" = "1" ]; then
+    if chattr +i -- "$VAR" >/dev/null 2>&1 && \
+       lsattr -d -- "$VAR" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+      IMMUTABLE_CLEARED=0
+      printf 'gpu-mode: restored immutable flag on %s\n' "$VAR" >&2
+    else
+      log_error "failed to restore immutable flag on $VAR"
+      if [ "$rc" -eq 0 ]; then
+        rc=2
+      fi
+    fi
+  fi
+  exit "$rc"
+}
+
+on_signal() {
+  local sig="$1" code="$2"
+  trap '' INT TERM HUP QUIT
+  printf 'gpu-mode: received SIG%s; cleaning up before exit %s\n' "$sig" "$code" >&2
+  if [ "$WRITE_ATTEMPTED" -eq 1 ] && [ "$WRITE_VERIFIED" -eq 0 ]; then
+    printf 'gpu-mode: WARNING: SIG%s arrived during an unverified write. The write may have landed; the mode state is unknown. Run "gpu-mode status" and, if needed, "gpu-mode restore %s".\n' \
+      "$sig" "${BACKUP_VAR:-<backup>}" >&2
+    log_line WARN "signal=SIG$sig write=attempted-unverified state=unknown backup=${BACKUP_VAR:-unknown}" || true
+  fi
+  exit "$code"
+}
+
+trap on_exit EXIT
+trap 'on_signal HUP 129' HUP
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal QUIT 131' QUIT
+
+# ---------------------------------------------------------------------------
+# Python helpers: byte reads, byte/whole-file writes, readback verification.
+# ---------------------------------------------------------------------------
+run_py() {
+  python3 - "$@" <<'PY'
+import hashlib
+import os
+import re
+import sys
+
+
+def err(msg, code=1):
+    print("gpu-mode[python]: " + str(msg), file=sys.stderr)
+    raise SystemExit(code)
+
+
+def read_file(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as exc:
+        err("cannot read {}: {}".format(path, exc))
+
+
+def write_bytes(path, data):
+    try:
+        fd = os.open(path, os.O_WRONLY)
+    except OSError as exc:
+        err("open for write failed: {}".format(exc))
+    try:
+        n = os.write(fd, data)
+        if n != len(data):
+            raise OSError("short write: {}/{}".format(n, len(data)))
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        err("write failed: {}".format(exc))
+    finally:
+        os.close(fd)
+
+
+cmd = sys.argv[1]
+args = sys.argv[2:]
+
+if cmd == "read_mode":
+    (path,) = args
+    data = read_file(path)
+    if len(data) <= 102:
+        err("{}: size {} <= 102".format(path, len(data)))
+    print(data[102])
+elif cmd == "attrs":
+    (path,) = args
+    data = read_file(path)
+    if len(data) < 4:
+        err("{}: size {} < 4".format(path, len(data)))
+    print(data[:4].hex())
+elif cmd == "sha256":
+    (path,) = args
+    print(hashlib.sha256(read_file(path)).hexdigest())
+elif cmd == "door_value":
+    (path,) = args
+    data = read_file(path)
+    if len(data) < 5:
+        err("{}: size {} < 5".format(path, len(data)))
+    print(data[4])
+elif cmd == "write":
+    path, target_s = args
+    target = int(target_s)
+    if target not in (0, 1, 2):
+        err("target {} not in 0..2".format(target))
+    data = bytearray(read_file(path))
+    if len(data) != 184:
+        err("{}: size {} != 184".format(path, len(data)))
+    if data[:4] != b"\x07\x00\x00\x00":
+        err("{}: attributes {} != 07000000".format(path, data[:4].hex()))
+    if data[102] not in (0, 1, 2):
+        err("{}: current data[0x62]={} not in 0..2".format(path, data[102]))
+    data[102] = target
+    write_bytes(path, data)
+elif cmd == "write_from":
+    path, source = args
+    data = read_file(source)
+    if len(data) != 184:
+        err("{}: size {} != 184".format(source, len(data)))
+    if data[:4] != b"\x07\x00\x00\x00":
+        err("{}: attributes {} != 07000000".format(source, data[:4].hex()))
+    if data[102] not in (0, 1, 2):
+        err("{}: data[0x62]={} not in 0..2".format(source, data[102]))
+    write_bytes(path, data)
+elif cmd == "verify_write":
+    path, backup, target_s = args
+    target = int(target_s)
+    after = read_file(path)
+    before = read_file(backup)
+    if len(after) != 184:
+        err("readback size {} != 184".format(len(after)), 2)
+    if after[:4] != b"\x07\x00\x00\x00":
+        err("readback attributes {} != 07000000".format(after[:4].hex()), 2)
+    if after[102] != target:
+        err("readback data[0x62]={} != {}".format(after[102], target), 2)
+    if len(before) != 184:
+        err("backup size {} != 184".format(len(before)), 2)
+    for i in range(184):
+        if i == 102:
+            continue
+        if after[i] != before[i]:
+            err(
+                "readback byte {} changed: {:#04x} -> {:#04x}".format(
+                    i, before[i], after[i]
+                ),
+                2,
+            )
+elif cmd == "verify_same":
+    path, expected = args
+    after = read_file(path)
+    want = read_file(expected)
+    if after != want:
+        err("readback differs from {}".format(expected), 2)
+elif cmd == "predicted":
+    path, target_s = args
+    target = int(target_s)
+    data = bytearray(read_file(path))
+    if len(data) != 184:
+        err("{}: size {} != 184".format(path, len(data)))
+    data[102] = target
+    print(hashlib.sha256(data).hexdigest())
+elif cmd == "validate_restore":
+    (path,) = args
+    data = read_file(path)
+    if len(data) != 184:
+        err("restore file {}: size {} != 184".format(path, len(data)))
+    if data[:4] != b"\x07\x00\x00\x00":
+        err("restore file {}: attributes {} != 07000000".format(path, data[:4].hex()))
+    if data[102] not in (0, 1, 2):
+        err("restore file {}: data[0x62]={} not in 0..2".format(path, data[102]))
+    print(data[102])
+elif cmd == "pin_restore":
+    # Read the source exactly once, validate it and (when present) its sidecar,
+    # then write those same bytes to a private pinned copy.  Later write/verify
+    # steps use the pinned copy, so a concurrent change to the user-supplied
+    # path cannot change what is restored.  The sidecar is parsed as data only:
+    # never as a filename and never through a shell.
+    source, dest, sidecar = args
+    data = read_file(source)
+    if len(data) != 184:
+        err("restore file {}: size {} != 184".format(source, len(data)))
+    if data[:4] != b"\x07\x00\x00\x00":
+        err("restore file {}: attributes {} != 07000000".format(source, data[:4].hex()))
+    if data[102] not in (0, 1, 2):
+        err("restore file {}: data[0x62]={} not in 0..2".format(source, data[102]))
+
+    want = None
+    if os.path.lexists(sidecar):
+        if os.path.islink(sidecar) or not os.path.isfile(sidecar):
+            err("sidecar {}: not a regular file".format(sidecar))
+        try:
+            with open(sidecar, "rb") as f:
+                raw = f.read(4097)
+        except OSError as exc:
+            err("cannot read sidecar {}: {}".format(sidecar, exc))
+        if len(raw) > 4096:
+            err("sidecar {}: too large".format(sidecar))
+        try:
+            text = raw.decode("ascii").strip()
+        except UnicodeDecodeError:
+            err("sidecar {}: not ASCII text".format(sidecar))
+        if re.fullmatch(r"[0-9a-fA-F]{64}", text) is None:
+            err("sidecar {}: invalid format (expected exactly one 64-hex SHA-256; filenames are not accepted)".format(sidecar))
+        want = text.lower()
+        got = hashlib.sha256(data).hexdigest()
+        if want != got:
+            err("sidecar {}: sha256 mismatch for {}".format(sidecar, source))
+    else:
+        print(
+            "gpu-mode: WARNING: sidecar {} is missing; backup integrity is NOT verified (legacy compatibility).".format(sidecar),
+            file=sys.stderr,
+        )
+
+    try:
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as exc:
+        err("cannot create pinned restore copy {}: {}".format(dest, exc))
+    try:
+        n = os.write(fd, data)
+        if n != len(data):
+            raise OSError("short write: {}/{}".format(n, len(data)))
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        err("cannot write pinned restore copy {}: {}".format(dest, exc))
+    finally:
+        os.close(fd)
+
+    print("restore-sidecar: {} {}".format("verified" if want is not None else "missing", sidecar))
+    print(data[102])
+else:
+    err("unknown python helper: {}".format(cmd))
+PY
+}
+
+# ---------------------------------------------------------------------------
+# Dependency checks
+# ---------------------------------------------------------------------------
+need_status_deps() {
+  local c
+  for c in python3 stat sha256sum; do
+    need_cmd "$c"
+  done
+}
+
+need_write_deps() {
+  local c
+  for c in python3 chattr lsattr sha256sum flock findmnt install stat cp chmod sync date; do
+    need_cmd "$c"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Read-only checks
+# ---------------------------------------------------------------------------
+ensure_regular_readable() {
+  [ -e "$VAR" ] || die 3 "variable not found: $VAR"
+  [ -r "$VAR" ] || die 3 "variable not readable: $VAR"
+}
+
+validate_var_strict() {
+  local size attrs mode
+  ensure_regular_readable
+
+  size="$(stat -c %s -- "$VAR" 2>/dev/null)" || die 3 "cannot stat $VAR"
+  [ "$size" = "$EXPECTED_SIZE" ] || \
+    die 1 "invalid size: $size != $EXPECTED_SIZE ($VAR)"
+
+  if ! attrs="$(run_py attrs "$VAR")"; then
+    die 1 "cannot read attributes from $VAR"
+  fi
+  [ "$attrs" = "$EXPECTED_ATTRS" ] || \
+    die 1 "invalid attributes: $attrs != $EXPECTED_ATTRS ($VAR)"
+
+  if ! mode="$(run_py read_mode "$VAR")"; then
+    die 1 "cannot read data[0x62] from $VAR"
+  fi
+  case "$mode" in
+    0|1|2) ;;
+    *) die 1 "invalid data[0x62] value: $mode (not 0|1|2)" ;;
+  esac
+}
+
+validate_door() {
+  local size value
+  [ -e "$DOOR" ] || \
+    die 1 "OemMagicDoor not found: $DOOR; use OpenRevo to switch once to unlock the door"
+  [ -r "$DOOR" ] || die 1 "OemMagicDoor not readable: $DOOR"
+
+  size="$(stat -c %s -- "$DOOR" 2>/dev/null)" || die 1 "cannot stat $DOOR"
+  [ "$size" = "$DOOR_SIZE" ] || \
+    die 1 "OemMagicDoor size $size != $DOOR_SIZE ($DOOR)"
+
+  if ! value="$(run_py door_value "$DOOR")"; then
+    die 1 "cannot read OemMagicDoor data byte"
+  fi
+  [ "$value" = "1" ] || \
+    die 1 "OemMagicDoor data[0]=$value (expected 1); gpu-mode does not write OemMagicDoor automatically; use OpenRevo to switch once to unlock the door, or obtain separate approval to write the door"
+}
+
+ac_status() {
+  local f found=0
+  for f in "$SYSFS_ROOT"/class/power_supply/AC*/online; do
+    [ -e "$f" ] || continue
+    found=1
+    if [ "$(cat -- "$f" 2>/dev/null || true)" = "1" ]; then
+      printf 'online\n'
+      return 0
+    fi
+  done
+  if [ "$found" -eq 1 ]; then
+    printf 'offline\n'
+  else
+    printf 'missing\n'
+  fi
+}
+
+check_ac_or_force() {
+  local force="$1" state
+  state="$(ac_status)"
+  if [ "$state" = "online" ]; then
+    return 0
+  fi
+  if [ "$force" = "1" ]; then
+    printf 'gpu-mode: warning: AC power is %s; continuing because --force\n' "$state" >&2
+    return 0
+  fi
+  die 1 "AC power is $state (expected online); connect AC or pass --force"
+}
+
+check_mount_rw() {
+  local opts
+  if ! opts="$(findmnt -no OPTIONS --target "$EFIVARS_DIR" 2>/dev/null | tail -n 1)"; then
+    die 3 "cannot determine efivarfs mount options for $EFIVARS_DIR"
+  fi
+  [ -n "$opts" ] || die 3 "cannot determine efivarfs mount options for $EFIVARS_DIR"
+  case ",$opts," in
+    *,ro,*) die 3 "efivarfs is mounted read-only: $opts" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Lock / backup / immutable
+# ---------------------------------------------------------------------------
+ensure_backup_dir() {
+  install -d -m 700 -- "$BACKUP_DIR" 2>/dev/null || \
+    die 3 "cannot create backup directory: $BACKUP_DIR"
+}
+
+acquire_lock() {
+  : >> "$LOCK_FILE" 2>/dev/null || die 3 "cannot create lock file: $LOCK_FILE"
+  exec 9>>"$LOCK_FILE"
+  if ! flock -n 9; then
+    die 1 "another gpu-mode is running (lock: $LOCK_FILE)"
+  fi
+}
+
+backup_current() {
+  local mode="$1" ts var_bak door_bak want got
+  ensure_backup_dir
+  ts="$(date +%Y%m%d-%H%M%S-%N)"
+  var_bak="$BACKUP_DIR/${BACKUP_VAR_PREFIX}-${mode}-${ts}.bin"
+  door_bak="$BACKUP_DIR/${BACKUP_DOOR_PREFIX}-${ts}.bin"
+
+  cp -- "$VAR" "$var_bak" || die 2 "backup failed: $var_bak"
+  cp -- "$DOOR" "$door_bak" || die 2 "backup failed: $door_bak"
+  chmod 600 -- "$var_bak" "$door_bak" || die 2 "cannot chmod backups"
+
+  if ! { sha256sum -- "$var_bak" | awk '{print $1}' > "$var_bak.sha256"; }; then
+    die 2 "cannot write $var_bak.sha256"
+  fi
+  if ! { sha256sum -- "$door_bak" | awk '{print $1}' > "$door_bak.sha256"; }; then
+    die 2 "cannot write $door_bak.sha256"
+  fi
+  chmod 600 -- "$var_bak.sha256" "$door_bak.sha256" || die 2 "cannot chmod backup checksums"
+
+  if ! run_py verify_same "$var_bak" "$VAR"; then
+    die 2 "backup verification failed: $var_bak"
+  fi
+  if ! run_py verify_same "$door_bak" "$DOOR"; then
+    die 2 "backup verification failed: $door_bak"
+  fi
+
+  want="$(cat -- "$var_bak.sha256")" || die 2 "cannot read $var_bak.sha256"
+  got="$(run_py sha256 "$var_bak")" || die 2 "cannot hash $var_bak"
+  [ "$want" = "$got" ] || die 2 "backup sha256 verification failed: $var_bak"
+  want="$(cat -- "$door_bak.sha256")" || die 2 "cannot read $door_bak.sha256"
+  got="$(run_py sha256 "$door_bak")" || die 2 "cannot hash $door_bak"
+  [ "$want" = "$got" ] || die 2 "backup sha256 verification failed: $door_bak"
+
+  BACKUP_VAR="$var_bak"
+  BACKUP_DOOR="$door_bak"
+  printf 'backup: %s\n' "$var_bak"
+  printf 'backup: %s\n' "$door_bak"
+}
+
+clear_immutable() {
+  local code="${1:-3}"
+  # Mark cleanup as needed BEFORE chattr runs: the immutable bit may already be
+  # clear when the process is signalled while chattr -i is still in flight.
+  # If chattr -i fails, EXIT cleanup still tries chattr +i; the requested exit
+  # code is preserved unless cleanup itself fails.
+  IMMUTABLE_CLEARED=1
+  if ! chattr -i -- "$VAR" 2>/dev/null; then
+    die "$code" "chattr -i failed: $VAR"
+  fi
+  if lsattr -d -- "$VAR" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+    die "$code" "chattr -i did not clear the immutable flag: $VAR"
+  fi
+}
+
+relock_immutable() {
+  if ! chattr +i -- "$VAR" 2>/dev/null; then
+    log_error "chattr +i failed: $VAR"
+    return 1
+  fi
+  if ! lsattr -d -- "$VAR" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+    log_error "immutable flag not visible after chattr +i: $VAR"
+    return 1
+  fi
+  IMMUTABLE_CLEARED=0
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Rollback after a readback mismatch.
+# ---------------------------------------------------------------------------
+rollback_after_bad_write() {
+  local mode="$1" action="$2"
+  printf 'gpu-mode: readback mismatch; rolling back from %s\n' "$BACKUP_VAR" >&2
+  clear_immutable 2
+  if ! run_py write_from "$VAR" "$BACKUP_VAR"; then
+    die 2 "readback mismatch and rollback write failed; inspect $BACKUP_VAR"
+  fi
+  sync || true
+  if ! relock_immutable; then
+    die 2 "readback mismatch; rollback written but immutable restore failed"
+  fi
+  if ! run_py verify_same "$VAR" "$BACKUP_VAR"; then
+    die 2 "readback mismatch and rollback verification failed; inspect $BACKUP_VAR"
+  fi
+  log_write "action=$action old=$mode new=$mode offset=$MODE_OFFSET result=readback-mismatch-rolled-back backup=$BACKUP_VAR"
+  die 2 "readback mismatch; original bytes restored from backup $BACKUP_VAR"
+}
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+cmd_status() {
+  [ "$#" -eq 0 ] || die 1 "status takes no arguments"
+  need_status_deps
+  ensure_regular_readable
+
+  local size attrs mode sha door_value door_size f found out
+
+  size="$(stat -c %s -- "$VAR" 2>/dev/null)" || die 3 "cannot stat $VAR"
+  if ! attrs="$(run_py attrs "$VAR")"; then
+    die 3 "cannot read attributes from $VAR"
+  fi
+  if ! mode="$(run_py read_mode "$VAR")"; then
+    die 3 "cannot read data[0x62] from $VAR"
+  fi
+  if ! sha="$(run_py sha256 "$VAR")"; then
+    die 3 "cannot hash $VAR"
+  fi
+
+  printf '== gpu-mode status ==\n'
+  printf 'variable: %s\n' "$VAR"
+  printf 'size: %s\n' "$size"
+  printf 'attributes: %s %s %s %s\n' \
+    "${attrs:0:2}" "${attrs:2:2}" "${attrs:4:2}" "${attrs:6:2}"
+  printf 'mode_byte: %s (data[0x62], file offset %s)\n' "$mode" "$MODE_OFFSET"
+  printf 'mode: %s (%s)\n' "$mode" "$(mode_label "$mode")"
+  printf 'sha256: %s\n' "$sha"
+  printf 'door: %s\n' "$DOOR"
+  if [ -e "$DOOR" ]; then
+    door_size="$(stat -c %s -- "$DOOR" 2>/dev/null || printf 'unknown')"
+    if door_value="$(run_py door_value "$DOOR" 2>/dev/null)"; then
+      printf 'door_value: %s\n' "$door_value"
+    else
+      printf 'door_value: unknown\n'
+    fi
+    printf 'door_size: %s\n' "$door_size"
+  else
+    printf 'door_value: missing\n'
+    printf 'door_size: missing\n'
+  fi
+
+  printf '%s\n' '--- PCI (NVIDIA) ---'
+  if command -v lspci >/dev/null 2>&1; then
+    lspci -nn 2>/dev/null | grep -iE 'nvidia|10de' || printf '(none)\n'
+  else
+    printf 'n/a\n'
+  fi
+
+  printf '%s\n' '--- Display (card*-eDP-*) ---'
+  found=0
+  for f in "$SYSFS_ROOT"/class/drm/card*-*/status; do
+    [ -e "$f" ] || continue
+    found=1
+    printf '%s: %s\n' "$(basename "$(dirname "$f")")" "$(cat -- "$f" 2>/dev/null || printf 'unknown')"
+  done
+  [ "$found" -eq 1 ] || printf '(none)\n'
+
+  printf '%s\n' '--- Backlight ---'
+  found=0
+  for f in "$SYSFS_ROOT"/class/backlight/*; do
+    [ -e "$f" ] || continue
+    found=1
+    printf 'backlight: %s\n' "$(basename "$f")"
+  done
+  [ "$found" -eq 1 ] || printf '(none)\n'
+
+  printf '%s\n' '--- Root port 0000:00:01.1 ---'
+  printf 'runtime_status: %s\n' "$(cat -- "$SYSFS_ROOT/bus/pci/devices/0000:00:01.1/power/runtime_status" 2>/dev/null || printf 'n/a')"
+  printf 'current_link_speed: %s\n' "$(cat -- "$SYSFS_ROOT/bus/pci/devices/0000:00:01.1/current_link_speed" 2>/dev/null || printf 'n/a')"
+
+  printf '%s\n' '--- nvidia-smi ---'
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      out="$(timeout 15 nvidia-smi --query-gpu=name,power.draw,pstate,memory.used,temperature.gpu --format=csv,noheader 2>&1 || true)"
+    else
+      out="$(nvidia-smi --query-gpu=name,power.draw,pstate,memory.used,temperature.gpu --format=csv,noheader 2>&1 || true)"
+    fi
+    if [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
+      printf '%s\n' "$out"
+    else
+      printf 'n/a\n'
+    fi
+  else
+    printf 'n/a\n'
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# set
+# ---------------------------------------------------------------------------
+preview_set() {
+  local target="$1" force="$2" reboot="$3" current sha_before sha_after ac
+  current="$(run_py read_mode "$VAR")" || die 1 "cannot read current mode"
+  ac="$(ac_status)"
+
+  if [ "$current" = "$target" ] && [ "$force" -ne 1 ]; then
+    printf 'already in mode %s (%s); nothing to do (use --force to rewrite)\n' "$current" "$(mode_label "$current")"
+    return 0
+  fi
+
+  sha_before="$(run_py sha256 "$VAR")" || die 1 "cannot hash $VAR"
+  sha_after="$(run_py predicted "$VAR" "$target")" || die 1 "cannot predict target hash"
+
+  printf 'dry-run: no chattr, no write, no reboot\n'
+  printf 'old: %s (%s)\n' "$current" "$(mode_label "$current")"
+  printf 'new: %s (%s)\n' "$target" "$(mode_label "$target")"
+  printf 'offset: %s (file) / data[0x62]\n' "$MODE_OFFSET"
+  printf 'bytes: 0x%02x -> 0x%02x\n' "$current" "$target"
+  printf 'sha256 before: %s\n' "$sha_before"
+  printf 'sha256 after (predicted): %s\n' "$sha_after"
+  printf 'ac_power: %s\n' "$ac"
+  if [ "$reboot" -eq 1 ]; then
+    printf 'reboot: requested (would run after a successful real write)\n'
+  else
+    printf 'reboot: no\n'
+  fi
+  printf 'no files changed.\n'
+}
+
+do_write_byte() {
+  local target="$1" reboot="$2" force="$3" mode sha_before sha_after
+
+  ensure_backup_dir
+  acquire_lock
+  validate_var_strict
+  validate_door
+  check_mount_rw
+  check_ac_or_force "$force"
+
+  mode="$(run_py read_mode "$VAR")" || die 1 "cannot read current mode"
+  sha_before="$(run_py sha256 "$VAR")" || die 1 "cannot hash $VAR"
+
+  backup_current "$mode"
+  clear_immutable
+
+  WRITE_ATTEMPTED=1
+  if ! run_py write "$VAR" "$target"; then
+    die 2 "write failed; the immutable flag will be restored by the exit trap"
+  fi
+  sync || true
+
+  if ! relock_immutable; then
+    die 2 "write completed but the immutable flag could not be restored"
+  fi
+  if ! run_py verify_write "$VAR" "$BACKUP_VAR" "$target"; then
+    rollback_after_bad_write "$mode" set
+  fi
+  WRITE_VERIFIED=1
+
+  sha_after="$(run_py sha256 "$VAR")" || die 2 "cannot hash $VAR after write"
+  log_write "action=set old=$mode new=$target offset=$MODE_OFFSET sha_before=$sha_before sha_after=$sha_after result=ok backup=$BACKUP_VAR"
+  printf 'set OK: mode %s (%s) -> %s (%s)\n' "$mode" "$(mode_label "$mode")" "$target" "$(mode_label "$target")"
+  printf 'sha256: %s -> %s\n' "$sha_before" "$sha_after"
+  printf 'backup: %s\n' "$BACKUP_VAR"
+
+  if [ "$reboot" -eq 1 ]; then
+    if [ "$TESTING" -eq 1 ]; then
+      printf '[testing] would run: systemctl reboot\n'
+    else
+      printf 'rebooting...\n'
+      systemctl reboot || die 2 "write succeeded but systemctl reboot failed"
+    fi
+  fi
+}
+
+cmd_set() {
+  local target="" dry=0 reboot=0 force=0 arg current
+
+  while [ "$#" -gt 0 ]; do
+    arg="$1"
+    shift
+    case "$arg" in
+      0|1|2)
+        [ -z "$target" ] || die 1 "multiple modes specified"
+        target="$arg"
+        ;;
+      --dry-run) dry=1 ;;
+      --reboot) reboot=1 ;;
+      --force) force=1 ;;
+      -*) die 1 "unknown option: $arg" ;;
+      *) die 1 "invalid mode: $arg (expected 0|1|2)" ;;
+    esac
+  done
+
+  [ -n "$target" ] || die 1 "set requires a mode: set 0|1|2 [--dry-run] [--reboot] [--force]"
+  if [ "$reboot" -eq 1 ] && [ "$TESTING" -eq 0 ]; then
+    need_cmd systemctl
+  fi
+
+  if [ "$dry" -eq 1 ]; then
+    need_status_deps
+    validate_var_strict
+    validate_door
+    preview_set "$target" "$force" "$reboot"
+    return 0
+  fi
+
+  need_write_deps
+  validate_var_strict
+  validate_door
+  current="$(run_py read_mode "$VAR")" || die 1 "cannot read current mode"
+  if [ "$current" = "$target" ] && [ "$force" -ne 1 ]; then
+    printf 'already in mode %s (%s); nothing to do (use --force to rewrite)\n' "$current" "$(mode_label "$current")"
+    return 0
+  fi
+
+  do_write_byte "$target" "$reboot" "$force"
+}
+
+# ---------------------------------------------------------------------------
+# self-test
+# ---------------------------------------------------------------------------
+cmd_self_test() {
+  [ "$#" -eq 0 ] || die 1 "self-test takes no arguments"
+  need_write_deps
+  validate_var_strict
+  validate_door
+
+  ensure_backup_dir
+  acquire_lock
+  validate_var_strict
+  validate_door
+  check_mount_rw
+  check_ac_or_force 0
+
+  local mode sha_before sha_after
+  mode="$(run_py read_mode "$VAR")" || die 1 "cannot read current mode"
+  sha_before="$(run_py sha256 "$VAR")" || die 1 "cannot hash $VAR"
+
+  backup_current "$mode"
+  clear_immutable
+
+  WRITE_ATTEMPTED=1
+  if ! run_py write "$VAR" "$mode"; then
+    die 2 "self-test write failed; the immutable flag will be restored by the exit trap"
+  fi
+  sync || true
+  if ! relock_immutable; then
+    die 2 "self-test write completed but the immutable flag could not be restored"
+  fi
+  if ! run_py verify_write "$VAR" "$BACKUP_VAR" "$mode"; then
+    rollback_after_bad_write "$mode" self-test
+  fi
+
+  sha_after="$(run_py sha256 "$VAR")" || die 2 "cannot hash $VAR after self-test"
+  if [ "$sha_before" != "$sha_after" ]; then
+    rollback_after_bad_write "$mode" self-test
+  fi
+  WRITE_VERIFIED=1
+
+  log_write "action=self-test mode=$mode offset=$MODE_OFFSET sha_before=$sha_before sha_after=$sha_after result=ok backup=$BACKUP_VAR"
+  printf 'self-test OK: sha256=%s unchanged, mode=%s\n' "$sha_after" "$mode"
+}
+
+# ---------------------------------------------------------------------------
+# restore
+# ---------------------------------------------------------------------------
+cmd_restore() {
+  [ "$#" -eq 1 ] || die 1 "restore requires exactly one 184-byte backup: restore <backup.bin>"
+  local source="$1" sidecar target size attrs current sha_before sha_after pinned pin_out
+
+  [ -e "$source" ] || die 1 "restore file not found: $source"
+  [ -r "$source" ] || die 1 "restore file not readable: $source"
+  # Never derive a path from sidecar contents: the only path checked is the
+  # fixed <source>.sha256 next to the user-selected file.
+  sidecar="${source}.sha256"
+  need_write_deps
+
+  size="$(stat -c %s -- "$source" 2>/dev/null)" || die 1 "cannot stat restore file: $source"
+  [ "$size" = "$EXPECTED_SIZE" ] || \
+    die 1 "restore file size $size != $EXPECTED_SIZE ($source)"
+  if ! attrs="$(run_py attrs "$source")"; then
+    die 1 "cannot read restore file attributes: $source"
+  fi
+  [ "$attrs" = "$EXPECTED_ATTRS" ] || \
+    die 1 "restore file attributes $attrs != $EXPECTED_ATTRS ($source)"
+  if ! target="$(run_py validate_restore "$source")"; then
+    die 1 "invalid restore file: $source"
+  fi
+
+  validate_var_strict
+  validate_door
+
+  ensure_backup_dir
+  acquire_lock
+  validate_var_strict
+  validate_door
+  check_mount_rw
+  check_ac_or_force 0
+
+  current="$(run_py read_mode "$VAR")" || die 1 "cannot read current mode"
+  sha_before="$(run_py sha256 "$VAR")" || die 1 "cannot hash $VAR"
+
+  # Verify the sidecar (if present) and pin the exact bytes that will be
+  # written BEFORE backup/chattr/write.  pin_restore reads the source once,
+  # checks its size/attrs/mode and the optional sidecar in that same read, then
+  # stores those bytes privately.  A missing sidecar keeps the original spec
+  # working but is warned about on stderr: it is NOT verified integrity.
+  pinned="$BACKUP_DIR/.restore-source.$$.$(date +%s%N)"
+  if ! pin_out="$(run_py pin_restore "$source" "$pinned" "$sidecar")"; then
+    rm -f -- "$pinned" 2>/dev/null || true
+    die 1 "restore file failed integrity/sidecar verification: $source"
+  fi
+  PINNED_SOURCE="$pinned"
+  printf '%s\n' "$pin_out"
+
+  backup_current "$current"
+  clear_immutable
+
+  WRITE_ATTEMPTED=1
+  if ! run_py write_from "$VAR" "$PINNED_SOURCE"; then
+    die 2 "restore write failed; the immutable flag will be restored by the exit trap"
+  fi
+  sync || true
+  if ! relock_immutable; then
+    die 2 "restore write completed but the immutable flag could not be restored"
+  fi
+  if ! run_py verify_same "$VAR" "$PINNED_SOURCE"; then
+    rollback_after_bad_write "$current" restore
+  fi
+  WRITE_VERIFIED=1
+
+  sha_after="$(run_py sha256 "$VAR")" || die 2 "cannot hash $VAR after restore"
+  log_write "action=restore old=$current new=$target offset=$MODE_OFFSET sha_before=$sha_before sha_after=$sha_after source=$source sidecar=$sidecar result=ok backup=$BACKUP_VAR"
+  printf 'restore OK: mode %s (%s) -> %s (%s), sha256=%s\n' \
+    "$current" "$(mode_label "$current")" "$target" "$(mode_label "$target")" "$sha_after"
+  printf 'source: %s\n' "$source"
+  printf 'backup: %s\n' "$BACKUP_VAR"
+
+  rm -f -- "$PINNED_SOURCE" 2>/dev/null || true
+  PINNED_SOURCE=""
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+require_root() {
+  local cmd="$1"
+  if [ "$TESTING" -eq 1 ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -ne 0 ]; then
+    die 1 "must be run as root: sudo gpu-mode $cmd"
+  fi
+}
+
+main() {
+  if [ "$#" -eq 0 ]; then
+    usage >&2
+    exit 1
+  fi
+
+  local cmd="$1"
+  shift
+
+  case "$cmd" in
+    --help|-h|help)
+      usage
+      exit 0
+      ;;
+  esac
+
+  # Parse and validate argv before escalation: help and syntax errors must not
+  # prompt for sudo.  Only a syntactically valid command reaches sudo.
+  validate_cli "$cmd" "$@"
+  maybe_escalate "$cmd" "$@"
+
+  case "$cmd" in
+    status)
+      require_root status
+      cmd_status "$@"
+      ;;
+    self-test)
+      require_root self-test
+      cmd_self_test "$@"
+      ;;
+    set)
+      require_root set
+      cmd_set "$@"
+      ;;
+    restore)
+      require_root restore
+      cmd_restore "$@"
+      ;;
+    *)
+      printf 'gpu-mode: unknown command: %s\n' "$cmd" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
