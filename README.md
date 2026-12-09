@@ -43,7 +43,20 @@ gpu-mode status
 
 - `--dry-run` 只打印 old/new、offset、SHA-256 与 AC 状态；不写 NVRAM、不创建备份、不写日志、不重启。
 - 真实写入要求 AC 在线；`--force` 仅 `set` 支持，不会绕过大小、属性、door、挂载、sidecar 或目标值校验。
+- 如果变量模式字节异常为本机已核实的 `255` 布局，可先使用 `gpu-mode set 0 --recover-invalid --dry-run` 预览；只有预览通过后，才考虑在 AC 在线且 door=1 时使用 `--recover-invalid` 实际恢复到混合模式。`--recover-invalid` 不允许用 `--force` 绕过 AC 检查。其他异常值仍应停止并使用 Windows OpenRevo 或人工核验的备份。
 - 未指定 `--reboot` 时，工具在写入并校验成功后停止，由用户决定何时重启。
+
+## 只读采集显卡状态
+
+`collect-gpu-state.sh` 只读取当前模式、完整 NVRAM 哈希、PCI/DRM、NVIDIA、内屏、背光、电源和本次启动日志；不会写入 NVRAM、执行 `chattr` 或重启。
+
+```bash
+./collect-gpu-state.sh hybrid-openrevo
+# 或
+./collect-gpu-state.sh dgpu-only-openrevo
+```
+
+报告默认保存到 `~/gpu-mode-data/`，命令最后会打印生成的完整路径。参数只是报告标签，不会触发显卡切换。AMD 平台报告中的 `MODE=0` 是混合模式，`MODE=1` 是独显直连，`MODE=2` 是纯核显；模式字段在 Linux efivarfs 文件中的位置是 offset `102`（payload `0x62`）。
 
 ## 备份与回退
 

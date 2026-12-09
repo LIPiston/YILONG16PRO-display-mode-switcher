@@ -595,8 +595,8 @@ add_corrupting_python_wrapper() {
 #!/usr/bin/env bash
 set -u
 REAL_PYTHON="$real_python"
-if [ "\${1:-}" = "-" ] && [ "\${2:-}" = "write" ]; then
-  path="\${3:-}"
+if [ "\${1:-}" = "-" ] && [ "\${3:-}" = "write" ]; then
+  path="\${4:-}"
   if [ -n "\$path" ] && [ ! -e "\${MOCK_LOG}/corrupt-used" ]; then
     : > "\${MOCK_LOG}/corrupt-used"
     "\$REAL_PYTHON" "\$@"
@@ -630,7 +630,7 @@ add_signal_python_wrapper() {
 #!/usr/bin/env bash
 set -u
 REAL_PYTHON="$real_python"
-if [ "\${1:-}" = "-" ] && [ "\${2:-}" = "write" ]; then
+if [ "\${1:-}" = "-" ] && [ "\${3:-}" = "write" ]; then
   : > "\${MOCK_LOG}/write-started"
   i=0
   while [ ! -e "\${MOCK_LOG}/release-write" ]; do
@@ -656,7 +656,7 @@ add_write_then_signal_python_wrapper() {
 #!/usr/bin/env bash
 set -u
 REAL_PYTHON="$real_python"
-if [ "\${1:-}" = "-" ] && [ "\${2:-}" = "write" ]; then
+if [ "\${1:-}" = "-" ] && [ "\${3:-}" = "write" ]; then
   "\$REAL_PYTHON" "\$@"
   rc=\$?
   if [ "\$rc" -ne 0 ]; then exit "\$rc"; fi
@@ -1056,15 +1056,17 @@ assert_not_exists "escalation sudo missing: no sudo log" "$CASE/mocklog/sudo.log
 new_case escdeny 0
 MOCK_SUDO_MODE=deny run_escalation_case "$CASE" status
 assert_eq "escalation auth denied: nonzero" "1" "$RC"
-assert_contains "escalation auth denied: clear message" "sudo failed"
-assert_contains "escalation auth denied: mentions authentication" "authentication"
+assert_contains "escalation auth denied: clear message" "incorrect password"
+assert_contains "escalation auth denied: command wrapper message" "sudo command failed"
+assert_not_contains "escalation auth denied: no guessed cause" "authentication denied"
 assert_not_exists "escalation auth denied: does not run command" "$CASE/gpu-mode.log"
 
 new_case escnotty 0
 MOCK_SUDO_MODE=notty run_escalation_case "$CASE" status
 assert_eq "escalation no tty: nonzero" "1" "$RC"
 assert_contains "escalation no tty: sudo message" "no tty"
-assert_contains "escalation no tty: clear message" "no terminal"
+assert_contains "escalation no tty: clear message" "sudo command failed"
+assert_contains "escalation no tty: preserves sudo diagnosis" "no tty"
 
 new_case escloop 0
 run_escalation_loop_guard "$CASE" status
@@ -1157,6 +1159,61 @@ assert_not_contains "status without nvidia-smi: no fake reading" "3.51 W"
 # ---------------------------------------------------------------------------
 # 3. set --dry-run
 # ---------------------------------------------------------------------------
+# Recovery requires the measured machine layout, not just size/attributes.
+new_case recovery 255
+python3 - "$CASE/efivars/$VAR_NAME" <<'PY'
+import sys
+raw = bytes.fromhex("07000000051d686000001a0100ffffffff010affffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff02ffffff00000000000000000000000000000000180000000000000000000000000000000000000000000000000001000000010100000000007402ec1000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+b = bytearray(raw)
+b[102] = 255
+open(sys.argv[1], "wb").write(b)
+PY
+cp -- "$CASE/efivars/$VAR_NAME" "$CASE/original-var.bin"
+run_case "$CASE" set 0 --recover-invalid --dry-run
+assert_eq "recovery preview: accepts measured ff state" "0" "$RC"
+assert_contains "recovery preview: invalid mode is unknown" "old: 255 (unknown)"
+assert_contains "recovery preview: predicts historical hybrid hash" "e43ab5c6d3ec70966d6f3a94e6a1837d49875e88f00dd459e5c7600893dadc74"
+assert_file_eq "recovery preview: no variable write" "$CASE/original-var.bin" "$CASE/efivars/$VAR_NAME"
+assert_not_exists "recovery preview: no chattr" "$CASE/mocklog/chattr.log"
+assert_eq "recovery preview: no backups" "0" "$(bin_count "$CASE/backups")"
+run_case "$CASE" set 0 --force
+assert_eq "recovery: force alone still refuses ff" "1" "$RC"
+assert_contains "recovery: explains explicit option" "--recover-invalid"
+run_case "$CASE" set 0 --recover-invalid
+assert_eq "recovery write: succeeds on mock" "0" "$RC"
+assert_only_mode_changed "recovery write: only offset 102 changed" "$CASE/original-var.bin" "$CASE/efivars/$VAR_NAME" 0
+assert_found_file "recovery write: retains invalid original" "$CASE/backups" 'OemMagicVariable-255-*.bin'
+assert_exists "recovery write: immutable restored" "$CASE/efivars/$VAR_NAME.immutable"
+
+new_case recoveryunknown 255
+run_case "$CASE" set 1 --recover-invalid --force
+assert_eq "recovery: refuses unmeasured layout" "1" "$RC"
+assert_not_exists "recovery rejected: no chattr" "$CASE/mocklog/chattr.log"
+assert_eq "recovery rejected: no backups" "0" "$(bin_count "$CASE/backups")"
+
+new_case recoveryoffline 255
+cp -- "$TEST_ROOT/recovery/original-var.bin" "$CASE/efivars/$VAR_NAME"
+printf '0\n' > "$CASE/sys/class/power_supply/AC/online"
+run_case "$CASE" set 0 --recover-invalid --force
+assert_eq "recovery offline force: refuses AC bypass" "1" "$RC"
+assert_contains "recovery offline force: explains AC" "AC power is offline"
+assert_not_exists "recovery offline force: no chattr" "$CASE/mocklog/chattr.log"
+assert_eq "recovery offline force: no backups" "0" "$(bin_count "$CASE/backups")"
+
+new_case recoverymissingac 255
+cp -- "$TEST_ROOT/recovery/original-var.bin" "$CASE/efivars/$VAR_NAME"
+rm -f -- "$CASE/sys/class/power_supply/AC/online"
+run_case "$CASE" set 0 --recover-invalid --force
+assert_eq "recovery missing AC force: refuses" "1" "$RC"
+assert_contains "recovery missing AC force: explains AC" "AC power is missing"
+assert_not_exists "recovery missing AC force: no chattr" "$CASE/mocklog/chattr.log"
+assert_eq "recovery missing AC force: no backups" "0" "$(bin_count "$CASE/backups")"
+
+new_case esccommandfailure 0
+MOCK_SUDO_RC=2 run_escalation_case "$CASE" set 1
+assert_eq "escalation command error: preserves exit code" "2" "$RC"
+assert_not_contains "escalation command error: no false authentication claim" "authentication denied"
+
 new_case dryrun 0
 sha_before="$(file_sha "$CASE/efivars/$VAR_NAME")"
 predicted="$(python3 - "$CASE/efivars/$VAR_NAME" <<'PY'

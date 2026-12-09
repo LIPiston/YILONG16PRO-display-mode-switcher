@@ -27,6 +27,7 @@ readonly DEFAULT_BACKUP_DIR="/var/lib/gpu-mode/backups"
 readonly DEFAULT_LOG="/var/log/gpu-mode.log"
 readonly DEFAULT_SYSFS="/sys"
 readonly DEFAULT_LOCK="/run/gpu-mode.lock"
+RECOVER_INVALID=0
 
 usage() {
   cat <<'EOF'
@@ -35,7 +36,7 @@ gpu-mode - switch the UEFI NVRAM display mode on MECHREVO YILONG (AMD)
 Usage:
   gpu-mode status
   gpu-mode self-test
-  gpu-mode set 0|1|2 [--dry-run] [--reboot] [--force]
+  gpu-mode set 0|1|2 [--dry-run] [--reboot] [--force] [--recover-invalid]
   gpu-mode restore <backup.bin>
   gpu-mode backups
 
@@ -73,6 +74,10 @@ Safety:
     that AC check and the "already in mode" skip; it never bypasses size,
     attributes, door, mount, sidecar, or target checks.
   * --dry-run prints old/new bytes, offset and SHA-256 without chattr/write.
+  * --recover-invalid (set only) accepts mode 255 only when all other bytes
+    match the measured YILONG baseline. It does not bypass AC or door checks.
+    The invalid original is saved as OemMagicVariable-255-*.bin for diagnosis;
+    it is not a valid restore source and is not automatically rotated away.
   * restore verifies <backup.bin>.sha256 when present and warns on stderr when
     it is missing; the warning means integrity is NOT verified.
   * --reboot is the only path that reboots; without it the tool stops after
@@ -134,7 +139,7 @@ validate_set_syntax() {
         [ -z "$target" ] || die 1 "multiple modes specified"
         target="$arg"
         ;;
-      --dry-run|--reboot|--force) ;;
+      --dry-run|--reboot|--force|--recover-invalid) ;;
       -*) die 1 "unknown option: $arg" ;;
       *) die 1 "invalid mode: $arg (expected 0|1|2)" ;;
     esac
@@ -207,7 +212,9 @@ escalate_with_sudo() {
     exit 0
   else
     rc=$?
-    printf 'gpu-mode: sudo failed (exit %s); authentication denied, cancelled, or no terminal\n' "$rc" >&2
+    # sudo returns the child's exit status too; preserve the specific sudo
+    # diagnostic already printed instead of guessing whether auth failed.
+    printf 'gpu-mode: sudo command failed (exit %s); see sudo output above\n' "$rc" >&2
     exit "$rc"
   fi
 }
@@ -488,7 +495,7 @@ trap 'on_signal QUIT 131' QUIT
 # Python helpers: byte reads, byte/whole-file writes, readback verification.
 # ---------------------------------------------------------------------------
 run_py() {
-  python3 - "$@" <<'PY'
+  python3 - "$RECOVER_INVALID" "$@" <<'PY'
 import hashlib
 import os
 import re
@@ -506,6 +513,27 @@ def read_file(path):
             return f.read()
     except OSError as exc:
         err("cannot read {}: {}".format(path, exc))
+
+
+def known_invalid(data):
+    # Hash of the complete measured efivarfs file after normalizing only the
+    # mode byte to hybrid. Derived from matching pre/post-GRUB snapshots.
+    return (
+        len(data) == 184
+        and data[102] == 255
+        and hashlib.sha256(data[:102] + b"\x00" + data[103:]).hexdigest()
+        == "e43ab5c6d3ec70966d6f3a94e6a1837d49875e88f00dd459e5c7600893dadc74"
+    )
+
+
+def validate_current_mode(data):
+    if data[102] in (0, 1, 2):
+        return
+    if recover_invalid and known_invalid(data):
+        return
+    err("invalid data[0x62] value: {} (not 0|1|2); --force cannot bypass this. "
+        "Use Windows OpenRevo, or set --recover-invalid only for the measured "
+        "mode-255 baseline (other bytes must match).".format(data[102]))
 
 
 def write_bytes(path, data):
@@ -527,8 +555,9 @@ def write_bytes(path, data):
         os.close(fd)
 
 
-cmd = sys.argv[1]
-args = sys.argv[2:]
+recover_invalid = sys.argv[1] == "1"
+cmd = sys.argv[2]
+args = sys.argv[3:]
 
 if cmd == "read_mode":
     (path,) = args
@@ -536,6 +565,12 @@ if cmd == "read_mode":
     if len(data) <= 102:
         err("{}: size {} <= 102".format(path, len(data)))
     print(data[102])
+elif cmd == "validate_current":
+    (path,) = args
+    data = read_file(path)
+    if len(data) != 184 or data[:4] != b"\x07\x00\x00\x00":
+        err("invalid current variable size or attributes")
+    validate_current_mode(data)
 elif cmd == "attrs":
     (path,) = args
     data = read_file(path)
@@ -561,8 +596,7 @@ elif cmd == "write":
         err("{}: size {} != 184".format(path, len(data)))
     if data[:4] != b"\x07\x00\x00\x00":
         err("{}: attributes {} != 07000000".format(path, data[:4].hex()))
-    if data[102] not in (0, 1, 2):
-        err("{}: current data[0x62]={} not in 0..2".format(path, data[102]))
+    validate_current_mode(data)
     data[102] = target
     write_bytes(path, data)
 elif cmd == "write_from":
@@ -572,8 +606,9 @@ elif cmd == "write_from":
         err("{}: size {} != 184".format(source, len(data)))
     if data[:4] != b"\x07\x00\x00\x00":
         err("{}: attributes {} != 07000000".format(source, data[:4].hex()))
-    if data[102] not in (0, 1, 2):
-        err("{}: data[0x62]={} not in 0..2".format(source, data[102]))
+    # Recovery rollback must be able to restore the exact invalid original.
+    # restore itself still validates its source strictly in pin_restore.
+    validate_current_mode(data)
     write_bytes(path, data)
 elif cmd == "verify_write":
     path, backup, target_s = args
@@ -730,10 +765,7 @@ validate_var_strict() {
   if ! mode="$(run_py read_mode "$VAR")"; then
     die 1 "cannot read data[0x62] from $VAR"
   fi
-  case "$mode" in
-    0|1|2) ;;
-    *) die 1 "invalid data[0x62] value: $mode (not 0|1|2)" ;;
-  esac
+  run_py validate_current "$VAR" || die 1 "current variable validation failed; no write performed"
 }
 
 validate_door() {
@@ -1172,7 +1204,13 @@ do_write_byte() {
   validate_var_strict
   validate_door
   check_mount_rw
-  check_ac_or_force "$force"
+  if [ "$RECOVER_INVALID" -eq 1 ]; then
+    # Recovery is an exceptional NVRAM write path.  It must never use
+    # --force to bypass the AC safety gate.
+    check_ac_or_force 0
+  else
+    check_ac_or_force "$force"
+  fi
 
   mode="$(run_py read_mode "$VAR")" || die 1 "cannot read current mode"
   sha_before="$(run_py sha256 "$VAR")" || die 1 "cannot hash $VAR"
@@ -1224,6 +1262,7 @@ cmd_set() {
       --dry-run) dry=1 ;;
       --reboot) reboot=1 ;;
       --force) force=1 ;;
+      --recover-invalid) RECOVER_INVALID=1 ;;
       -*) die 1 "unknown option: $arg" ;;
       *) die 1 "invalid mode: $arg (expected 0|1|2)" ;;
     esac

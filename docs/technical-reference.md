@@ -92,12 +92,13 @@ gpu-mode self-test
 ### 5.3 `set`
 
 ```bash
-gpu-mode set 0|1|2 [--dry-run] [--reboot] [--force]
+gpu-mode set 0|1|2 [--dry-run] [--reboot] [--force] [--recover-invalid]
 ```
 
 - `--dry-run`：仅预览，不执行 `chattr`、不写入、不创建备份、不写日志、不重启；仍执行只读的变量、属性、目标值与 door 校验。
 - `--reboot`：写回并校验成功后执行 `systemctl reboot`。
 - `--force`：允许在 AC 离线时写入，也允许在当前模式已等于目标时强制重写；不绕过其他校验。
+- `--recover-invalid`：仅用于本机已核实的 `data[0x62]=255` 异常布局；完整变量必须匹配白名单基线，且此选项不允许 `--force` 绕过 AC 检查。
 - 当前模式等于目标且未指定 `--force` 时，打印 `already in mode X` 并以 `0` 退出。
 
 ### 5.4 `restore`
@@ -190,7 +191,7 @@ bash tests/run-tests.sh
 在 `bwrap` 沙箱可用且以普通用户运行的本地测试环境中，最近一次结果为：
 
 ```text
-444 passed, 0 failed, 0 skipped
+471 passed, 0 failed, 0 skipped
 ```
 
 测试特性：
@@ -235,7 +236,102 @@ bash tests/run-tests.sh
 
 ### 11.2 自动化测试边界
 
-本地隔离测试结果为 `444 passed, 0 failed, 0 skipped`（见第 10 节），但测试未执行真实 NVRAM 写入、`chattr`、`sudo` 或重启。因此，真实硬件尚未由自动化流程验证；现有实机结论仅来自上述用户报告。
+本地隔离测试结果为 `471 passed, 0 failed, 0 skipped`（见第 10 节），但测试未执行真实 NVRAM 写入、`chattr`、`sudo` 或重启。因此，真实硬件尚未由自动化流程验证；实机结论来自用户手动操作的报告及采集快照（见第 11.1、11.3、11.4 节）。
+
+### 11.3 systemd-boot → GRUB 后的异常调查记录（2026-12-09）
+
+#### 现象
+
+用户在 GRUB 迁移后运行：
+
+```text
+gpu-mode set 1 --force
+[sudo] password for lipiston:
+Sorry, try again.
+[sudo] password for lipiston:
+gpu-mode: invalid data[0x62] value: 255 (not 0|1|2)
+gpu-mode: sudo failed (exit 1); authentication denied, cancelled, or no terminal
+```
+
+这包含两个不同问题：
+
+1. 第一次 sudo 密码认证失败；第二次认证成功，因为脚本已经继续读取了 efivar 并打印出模式字段错误。
+2. `data[0x62]=255` 是脚本在写入前发现的变量内容异常；`--force` 不应绕过该校验。旧版脚本又把子命令的非零退出统一误报成 `sudo failed`，造成“认证失败是主因”的错觉。
+
+#### 迁移与变量的时间线
+
+- 迁移前系统使用 systemd-boot。
+- 2026-12-08 12:20 开始保存启动链、ESP、XBOOTLDR、分区表和配置备份。
+- 迁移阶段执行了 GRUB 安装、启动项/BootOrder 调整及菜单清理；阶段脚本多处声明不写 EFI/NVRAM 中的业务变量，并未发现访问 `OemMagicVariable` 的代码。
+- `/etc/default/grub` 当前只有 `loglevel=3 quiet`，当前 `/proc/cmdline` 也没有 GPU 模式参数。
+- 历史命令记录显示迁移期间执行过 `gpu-mode set 2 --force`，之后又执行过 `gpu-mode set 1` 和 `gpu-mode set 1 --force`；shell history 没有保存这些命令的完整输出，因此无法证明其中任何一次是否成功写入。
+- 之后现场变量在文件 offset `102`（payload/API offset `0x62`）读到 `0xff`，导致 `gpu-mode` 拒绝继续写入。
+
+#### 已核实的变量证据
+
+目标变量是 184 B 的 Linux efivarfs 文件：4 B attributes + 180 B payload。模式字段是 payload `0x62`，所以 Linux 文件 offset 为 `4 + 98 = 102`；脚本原先使用 `MODE_OFFSET=102` 是正确的，不应改成 98。
+
+已采集到的完整哈希：
+
+| 状态 | `data[0x62]` | 文件 SHA-256 | Linux 硬件状态 |
+|---|---:|---|---|
+| 2026-12-02 混合基线 | `0` | `e43ab5c6d3ec70966d6f3a94e6a1837d49875e88f00dd459e5c7600893dadc74` | dGPU 在 PCI，总线内屏 `card1-eDP-1` |
+| 2026-12-02 独显基线 | `1` | `242822504988780cf72f6dd0d20d11ff462cd2f14c0f89f7e23239c3e2989242` | dGPU 在 PCI，内屏 `card2-eDP-2` |
+| 异常现场 | `255` | `ffce52dedf68de036d9ea6caafe27c83c7b4d4875f07315de0b42d95b03f02e9` | dGPU 未枚举 |
+| 2026-12-09 OpenRevo 混合 | `0` | `e43ab5c6d3ec70966d6f3a94e6a1837d49875e88f00dd459e5c7600893dadc74` | dGPU 正常加载，内屏 `card1-eDP-1` |
+| 2026-12-09 OpenRevo 独显直连 | `1` | `242822504988780cf72f6dd0d20d11ff462cd2f14c0f89f7e23239c3e2989242` | dGPU 正常加载，内屏 `card2-eDP-2` |
+
+将异常现场变量的内存副本中唯一的模式字节分别替换为 `0`、`1`、`2`、`255` 后，得到的哈希分别是：
+
+```text
+0   -> e43ab5c6d3ec70966d6f3a94e6a1837d49875e88f00dd459e5c7600893dadc74
+1   -> 242822504988780cf72f6dd0d20d11ff462cd2f14c0f89f7e23239c3e2989242
+2   -> c0ce0e65ede143f6e7110e3374ade4cd56ed1a038c1872d5087bf5a0e36b40b8
+255 -> ffce52dedf68de036d9ea6caafe27c83c7b4d4875f07315de0b42d95b03f02e9
+```
+
+这证明异常现场与正常混合基线的其他 183 个字节一致，异常集中在模式字段本身；没有证据显示 GRUB 迁移改坏了整个变量、attributes、`OemMagicDoor` 或其他字段。
+
+#### 当前因果判断
+
+**已确认：**
+
+- GRUB 迁移之后确实观察到 `0xff`，两者有时间上的先后关系。
+- 迁移脚本和阶段日志中没有发现直接写入 `OemMagicVariable` 的证据。
+- OpenRevo 在 Windows 中切回混合和独显直连后，Linux 重新得到两个完全匹配的历史正常快照；固件 GPU 模式切换本身正常。
+- `gpu-mode` 的旧版 `102` 偏移定义正确；问题不是 `98/102` 混淆。
+
+**尚未证明：**
+
+- 不能仅凭时间线断言“GRUB 把模式字节改成了 `0xff`”。
+- 不能从 shell history 确认迁移期间的 `gpu-mode set 2 --force` 是否写入、是否被固件拒绝或是否发生了未完整记录的异常。
+- 没有迁移前后 `OemMagicVariable` 的逐字节原始快照，所以不能还原 `0xff` 的确切写入者。
+
+当前最保守的结论是：**GRUB 迁移是时间相关背景，但没有直接因果证据；异常是一个孤立的模式字节状态，且已被 Windows/OpenRevo 通过同一变量恢复。**
+
+#### 关机黑屏记录
+
+纯核显模式下还观察到“屏幕亮着但黑屏、没有指针、关机等待较久”。2026-12-09 的上一轮日志显示：桌面会话先退出，niri/Wayland 随后出现 seatd 关闭相关错误；Hermes Gateway 的停止/排空过程又持续约 50 秒，systemd 日志停在停止用户管理器附近。该证据支持“关机阶段图形界面先消失、后台服务延迟退出”的解释，但不能证明每一次都能自行完成关机，也不能排除用户当时手动强制断电。它与 `OemMagicVariable` 的 `0xff` 异常暂未建立因果关系。
+
+#### 本次工具修改
+
+- 保留模式字段 Linux 文件 offset `102`。
+- `set` 新增 `--recover-invalid`，但只接受本机已经实测的异常布局：完整变量为 184 B、attributes 正确、当前模式字节为 `255`，且把该字节仅在内存中归一化为混合值后必须得到已验证的混合基线 SHA-256。其他异常布局仍拒绝。
+- 恢复前仍要求 AC 在线、`OemMagicDoor=1`，并先备份完整原始变量；不会自动写 door、不会自动重启。
+- 异常原始状态以 `OemMagicVariable-255-*.bin` 保存用于诊断，不作为普通合法模式恢复源。
+- 修正 sudo 重执行失败提示：不再把所有非零退出都写成“authentication denied”，而是保留 sudo 本身的具体错误，并提示查看上方输出。
+- 新增回归测试覆盖 `0xff` 异常恢复、未知异常布局拒绝和 sudo 子命令错误不误报；测试仍只使用隔离 mock，不触碰真实 efivarfs。
+
+### 11.4 Linux 实机 1 → 2 → 1 验证（2026-12-09）
+
+用户在目标机器上使用本仓库版本完成了一次真实切换：从独显直连 `mode 1` 切换到纯核显 `mode 2`，重启并采集后，再切回独显直连 `mode 1`，重启并再次采集。两次采集均由普通用户运行仓库内的 `collect-gpu-state.sh` 完成。
+
+| 阶段 | 报告 | 模式 | 文件 SHA-256 | 硬件证据 |
+|---|---|---:|---|---|
+| 纯核显 | `igpu-only-20261209-143607-eLVeGF.txt` | `2` | `c0ce0e65ede143f6e7110e3374ade4cd56ed1a038c1872d5087bf5a0e36b40b8` | NVIDIA 未枚举、无 NVIDIA 模块/设备节点；`card1-eDP-1` connected；`amdgpu_bl1`；根端口 suspended |
+| 切回独显直连 | `dgpu-only-20261209-143850-y5E480.txt` | `1` | `242822504988780cf72f6dd0d20d11ff462cd2f14c0f89f7e23239c3e2989242` | NVIDIA `01:00.0/01:00.1` 枚举；NVIDIA 模块已加载；`nvidia-smi` 正常；`card2-eDP-2` connected；`nvidia_0` |
+
+两份报告都记录变量大小 `184 B`、attributes `07000000`、`OemMagicDoor=1`，内核为 `7.3.6-arch1-2`。mode 2 的完整文件哈希与内存归一化得到的预期哈希一致；切回 mode 1 后的完整文件哈希与历史独显直连基线一致。这证明本次 Linux 实机切换链路已完成一次可验证的 `1 → 2 → 1` 往返，但不代表所有重启/关机路径都不存在其他问题。
 
 ## 12. 仓库文件
 
@@ -244,4 +340,6 @@ bash tests/run-tests.sh
 - `docs/technical-reference.md`：本技术参考
 - `tests/run-tests.sh`：纯本地 mock 测试
 
-本仓库未复制或修改 `~/Downloads/collect-gpu-state.sh`，也未创建额外的外部脚本或仓库元数据。
+- `collect-gpu-state.sh`：只读收集 GPU/NVRAM/PCI/DRM 状态
+
+本仓库的自动化测试不会执行真实 NVRAM 写入、`chattr`、`sudo` 或重启。
